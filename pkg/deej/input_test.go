@@ -94,7 +94,7 @@ func TestSerialInputLifecycle(t *testing.T) {
 		t.Helper()
 		select {
 		case event := <-events:
-			if event.SliderID != 0 || event.PercentValue != value {
+			if event.Generation != d.config.generation || event.SliderID != 0 || event.PercentValue != value {
 				t.Fatalf("got %+v, want slider 0 at %v", event, value)
 			}
 		case <-time.After(2 * time.Second):
@@ -194,5 +194,103 @@ func TestReloadOrdersSessionsBeforeInput(t *testing.T) {
 	}
 	if err := cfg.onConfigReloaded(); err != nil || ready {
 		t.Fatalf("input was not reset after session discovery: %v", err)
+	}
+}
+
+type reloadSession struct {
+	key      string
+	volume   float32
+	released bool
+}
+
+func (s *reloadSession) Key() string        { return s.key }
+func (s *reloadSession) GetVolume() float32 { return s.volume }
+func (s *reloadSession) Release()           { s.released = true }
+func (s *reloadSession) SetVolume(v float32) error {
+	s.volume = v
+	return nil
+}
+
+type reloadFinder struct {
+	session Session
+	err     error
+}
+
+func (f *reloadFinder) Release() error { return nil }
+func (f *reloadFinder) GetAllSessions() ([]Session, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return []Session{f.session}, nil
+}
+
+func TestReloadPreservesSessionsAndRejectsOldEvents(t *testing.T) {
+	d := inputFixture(t, "slider_mapping:\n  0: master\ncom_port: COM7\n")
+	cfg := d.config
+	old := &reloadSession{key: "master"}
+	next := &reloadSession{key: "music.exe"}
+	finder := &reloadFinder{session: old}
+	m, err := newSessionMap(d, d.logger, finder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.getAndAddSessions(); err != nil {
+		t.Fatal(err)
+	}
+	defer m.clear()
+	cfg.refreshSessions = func() error { return m.refreshSessionsLocked(true) }
+	load := func() error {
+		if err := cfg.userConfig.ReadConfig(strings.NewReader("slider_mapping:\n  0: music.exe\ncom_port: COM8\ninvert_sliders: true\n")); err != nil {
+			return err
+		}
+		return cfg.populateFromVipers()
+	}
+
+	pending := SliderMoveEvent{SliderID: 0, PercentValue: 0.5, Generation: cfg.generation}
+	finder.err = errors.New("device unavailable")
+	if err := cfg.applyReload(load); !errors.Is(err, finder.err) {
+		t.Fatalf("expected discovery error, got %v", err)
+	}
+	if old.released || cfg.ConnectionInfo.COMPort != "COM7" || cfg.InvertSliders || cfg.generation != pending.Generation {
+		t.Fatal("failed discovery changed the active configuration or released its session")
+	}
+	m.handleSliderMoveEvent(pending)
+	if old.volume != 0.5 {
+		t.Fatal("previous mapping stopped working after failed discovery")
+	}
+
+	finder.session, finder.err = next, nil
+	if err := cfg.applyReload(load); err != nil {
+		t.Fatal(err)
+	}
+	if !old.released || cfg.ConnectionInfo.COMPort != "COM8" || !cfg.InvertSliders {
+		t.Fatal("successful retry did not replace the previous configuration")
+	}
+	m.handleSliderMoveEvent(pending)
+	if next.volume != 0 {
+		t.Fatal("old event reached the new target")
+	}
+	pending.Generation = cfg.generation
+	m.handleSliderMoveEvent(pending)
+	if next.volume != 0.5 {
+		t.Fatal("current event did not reach the new target")
+	}
+}
+
+func TestQueuedSerialFrameDoesNotConsumeReset(t *testing.T) {
+	d := inputFixture(t, "input: serial\n")
+	sio, err := NewSerialIO(d, d.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.config.generation++
+	sio.resetFilter()
+	sio.handleFrame(d.logger, serialFrame{line: "512\r\n", generation: 0})
+	if !sio.reset || sio.lastKnownNumSliders != 0 {
+		t.Fatal("old frame changed filter state")
+	}
+	sio.handleFrame(d.logger, serialFrame{line: "512\r\n", generation: d.config.generation})
+	if sio.reset || sio.lastKnownNumSliders != 1 {
+		t.Fatal("new frame did not initialize the filter")
 	}
 }

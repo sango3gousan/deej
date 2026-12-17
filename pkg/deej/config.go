@@ -14,16 +14,11 @@ import (
 	"github.com/omriharel/deej/pkg/deej/util"
 )
 
-// CanonicalConfig provides application-wide access to configuration fields,
-// as well as loading/file watching logic for deej's configuration file
-type CanonicalConfig struct {
+// activeSettings can be restored without copying locks or Viper's file watcher.
+// Each load constructs a new slider map, leaving the previous map untouched.
+type activeSettings struct {
 	SliderMapping *sliderMap
 	Input         string
-
-	// Serialize config publication and session replacement with volume changes.
-	applyMu         sync.Mutex
-	refreshSessions func() error
-	reloadInput     func() error
 
 	ConnectionInfo struct {
 		COMPort  string
@@ -33,6 +28,18 @@ type CanonicalConfig struct {
 	InvertSliders bool
 
 	NoiseReductionLevel string
+}
+
+// CanonicalConfig provides application-wide access to configuration fields,
+// as well as loading/file watching logic for deej's configuration file
+type CanonicalConfig struct {
+	activeSettings
+
+	// Serialize config publication and session replacement with volume changes.
+	applyMu         sync.Mutex
+	generation      uint64
+	refreshSessions func() error
+	reloadInput     func() error
 
 	logger             *zap.SugaredLogger
 	notifier           Notifier
@@ -267,26 +274,39 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 }
 
 func (cc *CanonicalConfig) reload() error {
+	return cc.applyReload(cc.Load)
+}
+
+// Keep the previous settings and session handles together if discovery fails.
+func (cc *CanonicalConfig) applyReload(load func() error) error {
 	cc.applyMu.Lock()
 	defer cc.applyMu.Unlock()
-	if err := cc.Load(); err != nil {
+
+	previous, generation := cc.activeSettings, cc.generation
+	if err := load(); err != nil {
+		cc.activeSettings = previous
 		return err
 	}
 	if err := cc.onConfigReloaded(); err != nil {
-		cc.notifier.Notify("Configuration reload failed", err.Error())
+		// The generation advances only once session discovery has committed.
+		if cc.generation == generation {
+			cc.activeSettings = previous
+		}
+		if cc.notifier != nil {
+			cc.notifier.Notify("Configuration reload failed", err.Error())
+		}
 		return err
 	}
 	return nil
 }
 
 func (cc *CanonicalConfig) onConfigReloaded() error {
-	// A filter reset replays current slider positions on the next frame.
-	// Complete session discovery before allowing that replay.
 	if cc.refreshSessions != nil {
 		if err := cc.refreshSessions(); err != nil {
 			return fmt.Errorf("refresh audio sessions: %w", err)
 		}
 	}
+	cc.generation++
 	if cc.reloadInput != nil {
 		if err := cc.reloadInput(); err != nil {
 			return fmt.Errorf("reload input: %w", err)

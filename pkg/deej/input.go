@@ -22,6 +22,7 @@ type sliderInput interface {
 type SliderMoveEvent struct {
 	SliderID     int
 	PercentValue float32
+	Generation   uint64
 }
 
 func newInput(d *Deej) (sliderInput, error) {

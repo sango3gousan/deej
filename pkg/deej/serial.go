@@ -29,10 +29,11 @@ type SerialIO struct {
 	cancel      chan struct{}
 	done        chan struct{}
 
-	filterMu sync.Mutex
-	reset    bool
-	invert   bool
-	noise    string
+	filterMu   sync.Mutex
+	generation uint64
+	reset      bool
+	invert     bool
+	noise      string
 
 	lastKnownNumSliders        int
 	currentSliderPercentValues []float32
@@ -120,11 +121,11 @@ func (sio *SerialIO) start() error {
 			select {
 			case <-sio.cancel:
 				return
-			case line, ok := <-lines:
+			case frame, ok := <-lines:
 				if !ok {
 					return
 				}
-				sio.handleLine(namedLogger, line)
+				sio.handleFrame(namedLogger, frame)
 			}
 		}
 	}()
@@ -184,13 +185,19 @@ func (sio *SerialIO) Reload() error {
 func (sio *SerialIO) resetFilter() {
 	sio.filterMu.Lock()
 	defer sio.filterMu.Unlock()
+	sio.generation = sio.deej.config.generation
 	sio.reset = true
 	sio.invert = sio.deej.config.InvertSliders
 	sio.noise = sio.deej.config.NoiseReductionLevel
 }
 
-func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader, cancel <-chan struct{}) chan string {
-	ch := make(chan string)
+type serialFrame struct {
+	line       string
+	generation uint64
+}
+
+func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader, cancel <-chan struct{}) chan serialFrame {
+	ch := make(chan serialFrame)
 
 	go func() {
 		defer close(ch)
@@ -206,13 +213,16 @@ func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader, c
 				return
 			}
 
+			// Stamp before queuing. Delivery may block across a config reload.
+			sio.filterMu.Lock()
+			frame := serialFrame{line: line, generation: sio.generation}
+			sio.filterMu.Unlock()
 			if sio.deej.Verbose() {
 				logger.Debugw("Read new line", "line", line)
 			}
 
-			// deliver the line to the channel
 			select {
-			case ch <- line:
+			case ch <- frame:
 			case <-cancel:
 				return
 			}
@@ -222,7 +232,8 @@ func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader, c
 	return ch
 }
 
-func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
+func (sio *SerialIO) handleFrame(logger *zap.SugaredLogger, frame serialFrame) {
+	line := frame.line
 
 	// this function receives an unsanitized line which is guaranteed to end with LF,
 	// but most lines will end with CRLF. it may also have garbage instead of
@@ -239,6 +250,10 @@ func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 	numSliders := len(splitLine)
 
 	sio.filterMu.Lock()
+	if frame.generation != sio.generation {
+		sio.filterMu.Unlock()
+		return
+	}
 	if sio.reset {
 		sio.lastKnownNumSliders = 0
 		sio.reset = false
@@ -292,6 +307,7 @@ func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 			moveEvents = append(moveEvents, SliderMoveEvent{
 				SliderID:     sliderIdx,
 				PercentValue: normalizedScalar,
+				Generation:   frame.generation,
 			})
 
 			if sio.deej.Verbose() {

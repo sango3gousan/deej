@@ -96,20 +96,18 @@ func (m *sessionMap) release() error {
 	return nil
 }
 
-// assumes the session map is clean!
-// only call on a new session map or as part of refreshSessions which calls reset
+// Discover first so an enumeration failure leaves the active sessions usable.
 func (m *sessionMap) getAndAddSessions() error {
-
-	// mark that we're refreshing before anything else
+	// Throttle repeated automatic attempts even if the device is unavailable.
 	m.lastSessionRefresh = time.Now()
-	m.unmappedSessions = nil
-
 	sessions, err := m.sessionFinder.GetAllSessions()
 	if err != nil {
 		m.logger.Warnw("Failed to get sessions from session finder", "error", err)
 		return fmt.Errorf("get sessions from SessionFinder: %w", err)
 	}
 
+	m.clear()
+	m.unmappedSessions = nil
 	for _, session := range sessions {
 		m.add(session)
 
@@ -150,9 +148,6 @@ func (m *sessionMap) refreshSessionsLocked(force bool) error {
 	if !force && m.lastSessionRefresh.Add(minTimeBetweenSessionRefreshes).After(time.Now()) {
 		return nil
 	}
-
-	// clear and release sessions first
-	m.clear()
 
 	if err := m.getAndAddSessions(); err != nil {
 		m.logger.Warnw("Failed to re-acquire all audio sessions", "error", err)
@@ -204,6 +199,11 @@ func (m *sessionMap) sessionMapped(session Session) bool {
 func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
 	m.deej.config.applyMu.Lock()
 	defer m.deej.config.applyMu.Unlock()
+
+	// The event may have been waiting on applyMu during a mapping change.
+	if event.Generation != m.deej.config.generation {
+		return
+	}
 
 	// first of all, ensure our session map isn't moldy
 	if m.lastSessionRefresh.Add(maxTimeBetweenSessionRefreshes).Before(time.Now()) {
