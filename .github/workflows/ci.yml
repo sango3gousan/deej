@@ -28,5 +28,6 @@ jobs:
           cache-dependency-path: go.sum
       - name: Test
         run: go test -mod=readonly -count=1 -timeout=3m -v ./...
-      - name: Build
-        run: go build -mod=readonly ./...
+      # MinGW handles the legacy COFF relocations in rsrc_windows.syso.
+      - name: Build Windows executable
+        run: go build -mod=readonly -ldflags=-linkmode=external -o deej.exe ./pkg/deej/cmd
