@@ -8,7 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/jacobsa/go-serial/serial"
 	"go.uber.org/zap"
@@ -18,27 +18,26 @@ import (
 
 // SerialIO provides a deej-aware abstraction layer to managing serial I/O
 type SerialIO struct {
-	comPort  string
-	baudRate uint
-
 	deej   *Deej
 	logger *zap.SugaredLogger
 
-	stopChannel chan bool
-	connected   bool
+	mu          sync.Mutex
+	stopped     bool
+	open        func(serial.OpenOptions) (io.ReadWriteCloser, error)
 	connOptions serial.OpenOptions
 	conn        io.ReadWriteCloser
+	cancel      chan struct{}
+	done        chan struct{}
+
+	filterMu sync.Mutex
+	reset    bool
+	invert   bool
+	noise    string
 
 	lastKnownNumSliders        int
 	currentSliderPercentValues []float32
 
 	sliderMoveConsumers []chan SliderMoveEvent
-}
-
-// SliderMoveEvent represents a single slider move captured by deej
-type SliderMoveEvent struct {
-	SliderID     int
-	PercentValue float32
 }
 
 var expectedLinePattern = regexp.MustCompile(`^\d{1,4}(\|\d{1,4})*\r\n$`)
@@ -49,28 +48,26 @@ func NewSerialIO(deej *Deej, logger *zap.SugaredLogger) (*SerialIO, error) {
 	logger = logger.Named("serial")
 
 	sio := &SerialIO{
-		deej:                deej,
-		logger:              logger,
-		stopChannel:         make(chan bool),
-		connected:           false,
-		conn:                nil,
-		sliderMoveConsumers: []chan SliderMoveEvent{},
+		deej:   deej,
+		logger: logger,
+		open:   serial.Open,
 	}
 
 	logger.Debug("Created serial i/o instance")
-
-	// respond to config changes
-	sio.setupOnConfigReload()
 
 	return sio, nil
 }
 
 // Start attempts to connect to our arduino chip
 func (sio *SerialIO) Start() error {
+	sio.mu.Lock()
+	defer sio.mu.Unlock()
+	sio.stopped = false
+	return sio.start()
+}
 
-	// don't allow multiple concurrent connections
-	if sio.connected {
-		sio.logger.Warn("Already connected, can't start another without closing first")
+func (sio *SerialIO) start() error {
+	if sio.conn != nil {
 		return errors.New("serial: connection already active")
 	}
 
@@ -96,45 +93,60 @@ func (sio *SerialIO) Start() error {
 		"minReadSize", minimumReadSize)
 
 	var err error
-	sio.conn, err = serial.Open(sio.connOptions)
+	sio.conn, err = sio.open(sio.connOptions)
 	if err != nil {
 
 		// might need a user notification here, TBD
 		sio.logger.Warnw("Failed to open serial connection", "error", err)
+		switch {
+		case errors.Is(err, os.ErrPermission):
+			return fmt.Errorf("%s is busy. Close other serial monitors or deej instances: %w", sio.connOptions.PortName, err)
+		case errors.Is(err, os.ErrNotExist):
+			return fmt.Errorf("%s not found. Check com_port in config.yaml: %w", sio.connOptions.PortName, err)
+		}
 		return fmt.Errorf("open serial connection: %w", err)
 	}
 
 	namedLogger := sio.logger.Named(strings.ToLower(sio.connOptions.PortName))
 
 	namedLogger.Infow("Connected", "conn", sio.conn)
-	sio.connected = true
+	sio.cancel = make(chan struct{})
+	sio.done = make(chan struct{})
+	sio.resetFilter()
 
-	// read lines or await a stop
 	go func() {
-		connReader := bufio.NewReader(sio.conn)
-		lineChannel := sio.readLine(namedLogger, connReader)
-
+		defer close(sio.done)
+		lines := sio.readLine(namedLogger, bufio.NewReader(sio.conn), sio.cancel)
 		for {
 			select {
-			case <-sio.stopChannel:
-				sio.close(namedLogger)
-			case line := <-lineChannel:
+			case <-sio.cancel:
+				return
+			case line := <-lines:
 				sio.handleLine(namedLogger, line)
 			}
 		}
 	}()
-
 	return nil
 }
 
-// Stop signals us to shut down our serial connection, if one is active
+// Stop prevents a pending config reload from reopening the port.
 func (sio *SerialIO) Stop() {
-	if sio.connected {
-		sio.logger.Debug("Shutting down serial connection")
-		sio.stopChannel <- true
-	} else {
-		sio.logger.Debug("Not currently connected, nothing to stop")
+	sio.mu.Lock()
+	defer sio.mu.Unlock()
+	sio.stopped = true
+	sio.disconnect()
+}
+
+func (sio *SerialIO) disconnect() {
+	if sio.conn == nil {
+		return
 	}
+	close(sio.cancel)
+	<-sio.done
+	if err := sio.conn.Close(); err != nil {
+		sio.logger.Warnw("Failed to close serial connection", "error", err)
+	}
+	sio.conn = nil
 }
 
 // SubscribeToSliderMoveEvents returns an unbuffered channel that receives
@@ -146,59 +158,33 @@ func (sio *SerialIO) SubscribeToSliderMoveEvents() chan SliderMoveEvent {
 	return ch
 }
 
-func (sio *SerialIO) setupOnConfigReload() {
-	configReloadedChannel := sio.deej.config.SubscribeToChanges()
-
-	const stopDelay = 50 * time.Millisecond
-
-	go func() {
-		for {
-			select {
-			case <-configReloadedChannel:
-
-				// make any config reload unset our slider number to ensure process volumes are being re-set
-				// (the next read line will emit SliderMoveEvent instances for all sliders)\
-				// this needs to happen after a small delay, because the session map will also re-acquire sessions
-				// whenever the config file is reloaded, and we don't want it to receive these move events while the map
-				// is still cleared. this is kind of ugly, but shouldn't cause any issues
-				go func() {
-					<-time.After(stopDelay)
-					sio.lastKnownNumSliders = 0
-				}()
-
-				// if connection params have changed, attempt to stop and start the connection
-				if sio.deej.config.ConnectionInfo.COMPort != sio.connOptions.PortName ||
-					uint(sio.deej.config.ConnectionInfo.BaudRate) != sio.connOptions.BaudRate {
-
-					sio.logger.Info("Detected change in connection parameters, attempting to renew connection")
-					sio.Stop()
-
-					// let the connection close
-					<-time.After(stopDelay)
-
-					if err := sio.Start(); err != nil {
-						sio.logger.Warnw("Failed to renew connection after parameter change", "error", err)
-					} else {
-						sio.logger.Debug("Renewed connection successfully")
-					}
-				}
-			}
-		}
-	}()
-}
-
-func (sio *SerialIO) close(logger *zap.SugaredLogger) {
-	if err := sio.conn.Close(); err != nil {
-		logger.Warnw("Failed to close serial connection", "error", err)
-	} else {
-		logger.Debug("Serial connection closed")
+// Reload keeps existing subscriptions and retries failed connections.
+func (sio *SerialIO) Reload() {
+	sio.mu.Lock()
+	defer sio.mu.Unlock()
+	if sio.stopped {
+		return
 	}
-
-	sio.conn = nil
-	sio.connected = false
+	info := sio.deej.config.ConnectionInfo
+	if sio.conn != nil && info.COMPort == sio.connOptions.PortName && uint(info.BaudRate) == sio.connOptions.BaudRate {
+		sio.resetFilter()
+		return
+	}
+	sio.disconnect()
+	if err := sio.start(); err != nil {
+		sio.logger.Warnw("Failed to renew connection", "error", err)
+	}
 }
 
-func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) chan string {
+func (sio *SerialIO) resetFilter() {
+	sio.filterMu.Lock()
+	defer sio.filterMu.Unlock()
+	sio.reset = true
+	sio.invert = sio.deej.config.InvertSliders
+	sio.noise = sio.deej.config.NoiseReductionLevel
+}
+
+func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader, cancel <-chan struct{}) chan string {
 	ch := make(chan string)
 
 	go func() {
@@ -219,7 +205,11 @@ func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) c
 			}
 
 			// deliver the line to the channel
-			ch <- line
+			select {
+			case ch <- line:
+			case <-cancel:
+				return
+			}
 		}
 	}()
 
@@ -241,6 +231,14 @@ func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 	// split on pipe (|), this gives a slice of numerical strings between "0" and "1023"
 	splitLine := strings.Split(line, "|")
 	numSliders := len(splitLine)
+
+	sio.filterMu.Lock()
+	if sio.reset {
+		sio.lastKnownNumSliders = 0
+		sio.reset = false
+	}
+	invert, noise := sio.invert, sio.noise
+	sio.filterMu.Unlock()
 
 	// update our slider count, if needed - this will send slider move events for all
 	if numSliders != sio.lastKnownNumSliders {
@@ -275,12 +273,12 @@ func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 		normalizedScalar := util.NormalizeScalar(dirtyFloat)
 
 		// if sliders are inverted, take the complement of 1.0
-		if sio.deej.config.InvertSliders {
+		if invert {
 			normalizedScalar = 1 - normalizedScalar
 		}
 
 		// check if it changes the desired state (could just be a jumpy raw slider value)
-		if util.SignificantlyDifferent(sio.currentSliderPercentValues[sliderIdx], normalizedScalar, sio.deej.config.NoiseReductionLevel) {
+		if util.SignificantlyDifferent(sio.currentSliderPercentValues[sliderIdx], normalizedScalar, noise) {
 
 			// if it does, update the saved value and create a move event
 			sio.currentSliderPercentValues[sliderIdx] = normalizedScalar
@@ -300,7 +298,11 @@ func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 	if len(moveEvents) > 0 {
 		for _, consumer := range sio.sliderMoveConsumers {
 			for _, moveEvent := range moveEvents {
-				consumer <- moveEvent
+				select {
+				case consumer <- moveEvent:
+				case <-sio.cancel:
+					return
+				}
 			}
 		}
 	}

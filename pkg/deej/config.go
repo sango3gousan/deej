@@ -17,6 +17,8 @@ import (
 // as well as loading/file watching logic for deej's configuration file
 type CanonicalConfig struct {
 	SliderMapping *sliderMap
+	Input         string
+	reloadInput   func()
 
 	ConnectionInfo struct {
 		COMPort  string
@@ -50,6 +52,7 @@ const (
 
 	configKeySliderMapping       = "slider_mapping"
 	configKeyInvertSliders       = "invert_sliders"
+	configKeyInput               = "input"
 	configKeyCOMPort             = "com_port"
 	configKeyBaudRate            = "baud_rate"
 	configKeyNoiseReductionLevel = "noise_reduction"
@@ -87,6 +90,7 @@ func NewConfig(logger *zap.SugaredLogger, notifier Notifier) (*CanonicalConfig, 
 
 	userConfig.SetDefault(configKeySliderMapping, map[string][]string{})
 	userConfig.SetDefault(configKeyInvertSliders, false)
+	userConfig.SetDefault(configKeyInput, inputSerial)
 	userConfig.SetDefault(configKeyCOMPort, defaultCOMPort)
 	userConfig.SetDefault(configKeyBaudRate, defaultBaudRate)
 
@@ -217,6 +221,15 @@ func (cc *CanonicalConfig) StopWatchingConfigFile() {
 
 func (cc *CanonicalConfig) populateFromVipers() error {
 
+	mode := strings.ToLower(strings.TrimSpace(cc.userConfig.GetString(configKeyInput)))
+	if mode != inputSerial && mode != inputBLE {
+		return fmt.Errorf("unknown input %q (expected serial or ble)", mode)
+	}
+	if cc.Input != "" && mode != cc.Input {
+		return fmt.Errorf("changing input from %s to %s requires a restart", cc.Input, mode)
+	}
+	cc.Input = mode
+
 	// merge the slider mappings from the user and internal configs
 	cc.SliderMapping = sliderMapFromConfigs(
 		cc.userConfig.GetStringMapStringSlice(configKeySliderMapping),
@@ -224,16 +237,21 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 	)
 
 	// get the rest of the config fields - viper saves us a lot of effort here
-	cc.ConnectionInfo.COMPort = cc.userConfig.GetString(configKeyCOMPort)
+	if mode == inputSerial {
+		cc.ConnectionInfo.COMPort = cc.userConfig.GetString(configKeyCOMPort)
 
-	cc.ConnectionInfo.BaudRate = cc.userConfig.GetInt(configKeyBaudRate)
-	if cc.ConnectionInfo.BaudRate <= 0 {
-		cc.logger.Warnw("Invalid baud rate specified, using default value",
-			"key", configKeyBaudRate,
-			"invalidValue", cc.ConnectionInfo.BaudRate,
-			"defaultValue", defaultBaudRate)
+		cc.ConnectionInfo.BaudRate = cc.userConfig.GetInt(configKeyBaudRate)
+		if cc.ConnectionInfo.BaudRate <= 0 {
+			cc.logger.Warnw("Invalid baud rate specified, using default value",
+				"key", configKeyBaudRate,
+				"invalidValue", cc.ConnectionInfo.BaudRate,
+				"defaultValue", defaultBaudRate)
 
-		cc.ConnectionInfo.BaudRate = defaultBaudRate
+			cc.ConnectionInfo.BaudRate = defaultBaudRate
+		}
+	} else {
+		cc.ConnectionInfo.COMPort = ""
+		cc.ConnectionInfo.BaudRate = 0
 	}
 
 	cc.InvertSliders = cc.userConfig.GetBool(configKeyInvertSliders)
@@ -249,5 +267,8 @@ func (cc *CanonicalConfig) onConfigReloaded() {
 
 	for _, consumer := range cc.reloadConsumers {
 		consumer <- true
+	}
+	if cc.reloadInput != nil {
+		cc.reloadInput()
 	}
 }
