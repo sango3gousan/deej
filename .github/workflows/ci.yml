@@ -33,7 +33,7 @@ jobs:
         working-directory: pkg/deej/cmd
         shell: bash
         run: |
-          objcopy -I pe-i386 -O pe-x86-64 rsrc_windows.syso rsrc.amd64
-          mv rsrc.amd64 rsrc_windows.syso
+          windres -F pe-i386 -J coff -O res -i rsrc_windows.syso -o deej.res
+          windres -F pe-x86-64 -J res -O coff -i deej.res -o rsrc_windows.syso
       - name: Build Windows executable
         run: go build -mod=readonly -o deej.exe ./pkg/deej/cmd
