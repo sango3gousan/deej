@@ -92,11 +92,9 @@ func (sio *SerialIO) start() error {
 		"baudRate", sio.connOptions.BaudRate,
 		"minReadSize", minimumReadSize)
 
-	var err error
-	sio.conn, err = sio.open(sio.connOptions)
+	conn, err := sio.open(sio.connOptions)
 	if err != nil {
 
-		// might need a user notification here, TBD
 		sio.logger.Warnw("Failed to open serial connection", "error", err)
 		switch {
 		case errors.Is(err, os.ErrPermission):
@@ -107,6 +105,7 @@ func (sio *SerialIO) start() error {
 		return fmt.Errorf("open serial connection: %w", err)
 	}
 
+	sio.conn = conn
 	namedLogger := sio.logger.Named(strings.ToLower(sio.connOptions.PortName))
 
 	namedLogger.Infow("Connected", "conn", sio.conn)
@@ -121,7 +120,10 @@ func (sio *SerialIO) start() error {
 			select {
 			case <-sio.cancel:
 				return
-			case line := <-lines:
+			case line, ok := <-lines:
+				if !ok {
+					return
+				}
 				sio.handleLine(namedLogger, line)
 			}
 		}
@@ -159,21 +161,24 @@ func (sio *SerialIO) SubscribeToSliderMoveEvents() chan SliderMoveEvent {
 }
 
 // Reload keeps existing subscriptions and retries failed connections.
-func (sio *SerialIO) Reload() {
+func (sio *SerialIO) Reload() error {
 	sio.mu.Lock()
 	defer sio.mu.Unlock()
 	if sio.stopped {
-		return
+		return nil
 	}
 	info := sio.deej.config.ConnectionInfo
 	if sio.conn != nil && info.COMPort == sio.connOptions.PortName && uint(info.BaudRate) == sio.connOptions.BaudRate {
-		sio.resetFilter()
-		return
+		select {
+		case <-sio.done:
+			// EOF or a read error ended delivery. Reopen even on the same port.
+		default:
+			sio.resetFilter()
+			return nil
+		}
 	}
 	sio.disconnect()
-	if err := sio.start(); err != nil {
-		sio.logger.Warnw("Failed to renew connection", "error", err)
-	}
+	return sio.start()
 }
 
 func (sio *SerialIO) resetFilter() {
@@ -188,6 +193,7 @@ func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader, c
 	ch := make(chan string)
 
 	go func() {
+		defer close(ch)
 		for {
 			line, err := reader.ReadString('\n')
 			if err != nil {

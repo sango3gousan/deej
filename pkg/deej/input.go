@@ -14,7 +14,7 @@ const (
 type sliderInput interface {
 	Start() error
 	Stop()
-	Reload()
+	Reload() error
 	SubscribeToSliderMoveEvents() chan SliderMoveEvent
 }
 

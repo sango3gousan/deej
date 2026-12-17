@@ -79,7 +79,9 @@ func (m *sessionMap) initialize() error {
 		return fmt.Errorf("get all sessions during init: %w", err)
 	}
 
-	m.setupOnConfigReload()
+	m.deej.config.refreshSessions = func() error {
+		return m.refreshSessionsLocked(true)
+	}
 	m.setupOnSliderMove()
 
 	return nil
@@ -122,20 +124,6 @@ func (m *sessionMap) getAndAddSessions() error {
 	return nil
 }
 
-func (m *sessionMap) setupOnConfigReload() {
-	configReloadedChannel := m.deej.config.SubscribeToChanges()
-
-	go func() {
-		for {
-			select {
-			case <-configReloadedChannel:
-				m.logger.Info("Detected config reload, attempting to re-acquire all audio sessions")
-				m.refreshSessions(false)
-			}
-		}
-	}()
-}
-
 func (m *sessionMap) setupOnSliderMove() {
 	sliderEventsChannel := m.deej.input.SubscribeToSliderMoveEvents()
 
@@ -151,10 +139,16 @@ func (m *sessionMap) setupOnSliderMove() {
 
 // performance: explain why force == true at every such use to avoid unintended forced refresh spams
 func (m *sessionMap) refreshSessions(force bool) {
+	m.deej.config.applyMu.Lock()
+	defer m.deej.config.applyMu.Unlock()
+	m.refreshSessionsLocked(force)
+}
+
+func (m *sessionMap) refreshSessionsLocked(force bool) error {
 
 	// make sure enough time passed since the last refresh, unless force is true in which case always clear
 	if !force && m.lastSessionRefresh.Add(minTimeBetweenSessionRefreshes).After(time.Now()) {
-		return
+		return nil
 	}
 
 	// clear and release sessions first
@@ -162,9 +156,10 @@ func (m *sessionMap) refreshSessions(force bool) {
 
 	if err := m.getAndAddSessions(); err != nil {
 		m.logger.Warnw("Failed to re-acquire all audio sessions", "error", err)
-	} else {
-		m.logger.Debug("Re-acquired sessions successfully")
+		return err
 	}
+	m.logger.Debug("Re-acquired sessions successfully")
+	return nil
 }
 
 // returns true if a session is not currently mapped to any slider, false otherwise
@@ -207,11 +202,13 @@ func (m *sessionMap) sessionMapped(session Session) bool {
 }
 
 func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
+	m.deej.config.applyMu.Lock()
+	defer m.deej.config.applyMu.Unlock()
 
 	// first of all, ensure our session map isn't moldy
 	if m.lastSessionRefresh.Add(maxTimeBetweenSessionRefreshes).Before(time.Now()) {
 		m.logger.Debug("Stale session map detected on slider move, refreshing")
-		m.refreshSessions(true)
+		m.refreshSessionsLocked(true)
 	}
 
 	// get the targets mapped to this slider from the config
@@ -261,13 +258,13 @@ func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
 	// processes could've opened since the last time this slider moved.
 	// if they haven't, the cooldown will take care to not spam it up
 	if !targetFound {
-		m.refreshSessions(false)
+		m.refreshSessionsLocked(false)
 	} else if adjustmentFailed {
 
 		// performance: the reason that forcing a refresh here is okay is that we'll only get here
 		// when a session's SetVolume call errored, such as in the case of a stale master session
 		// (or another, more catastrophic failure happens)
-		m.refreshSessions(true)
+		m.refreshSessionsLocked(true)
 	}
 }
 

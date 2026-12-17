@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -18,7 +19,11 @@ import (
 type CanonicalConfig struct {
 	SliderMapping *sliderMap
 	Input         string
-	reloadInput   func()
+
+	// Serialize config publication and session replacement with volume changes.
+	applyMu         sync.Mutex
+	refreshSessions func() error
+	reloadInput     func() error
 
 	ConnectionInfo struct {
 		COMPort  string
@@ -143,6 +148,7 @@ func (cc *CanonicalConfig) Load() error {
 	// canonize the configuration with viper's helpers
 	if err := cc.populateFromVipers(); err != nil {
 		cc.logger.Warnw("Failed to populate config fields", "error", err)
+		cc.notifier.Notify("Invalid configuration!", err.Error())
 		return fmt.Errorf("populate config fields: %w", err)
 	}
 
@@ -193,13 +199,11 @@ func (cc *CanonicalConfig) WatchConfigFileChanges() {
 				// wait a bit to let the editor actually flush the new file contents to disk
 				<-time.After(delayBetweenEventAndReload)
 
-				if err := cc.Load(); err != nil {
-					cc.logger.Warnw("Failed to reload config file", "error", err)
+				if err := cc.reload(); err != nil {
+					cc.logger.Warnw("Failed to reload configuration", "error", err)
 				} else {
 					cc.logger.Info("Reloaded config successfully")
 					cc.notifier.Notify("Configuration reloaded!", "Your changes have been applied.")
-
-					cc.onConfigReloaded()
 				}
 
 				// don't forget to update the time
@@ -262,13 +266,37 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 	return nil
 }
 
-func (cc *CanonicalConfig) onConfigReloaded() {
+func (cc *CanonicalConfig) reload() error {
+	cc.applyMu.Lock()
+	defer cc.applyMu.Unlock()
+	if err := cc.Load(); err != nil {
+		return err
+	}
+	if err := cc.onConfigReloaded(); err != nil {
+		cc.notifier.Notify("Configuration reload failed", err.Error())
+		return err
+	}
+	return nil
+}
+
+func (cc *CanonicalConfig) onConfigReloaded() error {
+	// A filter reset replays current slider positions on the next frame.
+	// Complete session discovery before allowing that replay.
+	if cc.refreshSessions != nil {
+		if err := cc.refreshSessions(); err != nil {
+			return fmt.Errorf("refresh audio sessions: %w", err)
+		}
+	}
+	if cc.reloadInput != nil {
+		if err := cc.reloadInput(); err != nil {
+			return fmt.Errorf("reload input: %w", err)
+		}
+	}
+
 	cc.logger.Debug("Notifying consumers about configuration reload")
 
 	for _, consumer := range cc.reloadConsumers {
 		consumer <- true
 	}
-	if cc.reloadInput != nil {
-		cc.reloadInput()
-	}
+	return nil
 }

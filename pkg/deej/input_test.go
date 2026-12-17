@@ -1,6 +1,7 @@
 package deej
 
 import (
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -76,6 +77,12 @@ func TestSerialInputLifecycle(t *testing.T) {
 	if err := src.Start(); err != nil {
 		t.Fatal(err)
 	}
+	reload := func() {
+		t.Helper()
+		if err := d.config.onConfigReloaded(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	send := func(line string) {
 		t.Helper()
 		peer.SetWriteDeadline(time.Now().Add(2 * time.Second))
@@ -94,15 +101,21 @@ func TestSerialInputLifecycle(t *testing.T) {
 			t.Fatal("missing slider event")
 		}
 	}
-	send("0\r\n30\r\n1023\r\n")
+	send("0\r\n31\r\n1023\r\n")
 	expect(0)
-	expect(1) // 2% movement suppressed by high noise reduction
+	expect(1) // 3% movement suppressed by high noise reduction
 
-	d.config.onConfigReloaded()
-	send("1023\r\n")
-	expect(1)
+	d.config.NoiseReductionLevel = "default"
+	reload()
+	send("0\r\n31\r\n")
+	expect(0)
+	expect(0.03) // the same movement passes the default threshold
+
+	reload()
+	send("31\r\n")
+	expect(0.03)
 	d.config.InvertSliders = true
-	d.config.onConfigReloaded()
+	reload()
 	send("1023\r\n")
 	expect(0)
 	if len(opens) != 1 || opens[0].PortName != "COM4" || opens[0].BaudRate != 9600 {
@@ -111,13 +124,33 @@ func TestSerialInputLifecycle(t *testing.T) {
 
 	old := peer
 	d.config.ConnectionInfo.COMPort = "COM8"
-	d.config.onConfigReloaded()
+	reload()
 	if len(opens) != 2 || opens[1].PortName != "COM8" {
 		t.Fatalf("port change not applied: %v", opens)
 	}
 	old.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := old.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("old port still open: %v", err)
+	}
+	sio := src.(*SerialIO)
+	peer.Close()
+	select {
+	case <-sio.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("EOF did not terminate delivery")
+	}
+	open := sio.open
+	busy := errors.New("port busy")
+	sio.open = func(serial.OpenOptions) (io.ReadWriteCloser, error) {
+		return nil, busy
+	}
+	if err := d.config.onConfigReloaded(); !errors.Is(err, busy) {
+		t.Fatalf("missing reconnect failure: %v", err)
+	}
+	sio.open = open
+	reload()
+	if len(opens) != 3 || opens[2].PortName != "COM8" {
+		t.Fatalf("same-port retry failed: %v", opens)
 	}
 	send("1023\r\n0\r\n")
 	expect(0)
@@ -132,8 +165,34 @@ func TestSerialInputLifecycle(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("stop blocked")
 	}
-	d.config.onConfigReloaded()
-	if len(opens) != 2 {
+	reload()
+	if len(opens) != 3 {
 		t.Fatal("reload reopened a stopped input")
+	}
+}
+
+func TestReloadOrdersSessionsBeforeInput(t *testing.T) {
+	cfg := inputFixture(t, "input: serial\n").config
+	ready := false
+	failed := errors.New("session discovery failed")
+	cfg.refreshSessions = func() error {
+		return failed
+	}
+	cfg.reloadInput = func() error {
+		if !ready {
+			t.Fatal("input reset before session discovery completed")
+		}
+		ready = false
+		return nil
+	}
+	if err := cfg.onConfigReloaded(); !errors.Is(err, failed) {
+		t.Fatalf("missing session error: %v", err)
+	}
+	cfg.refreshSessions = func() error {
+		ready = true
+		return nil
+	}
+	if err := cfg.onConfigReloaded(); err != nil || ready {
+		t.Fatalf("input was not reset after session discovery: %v", err)
 	}
 }
