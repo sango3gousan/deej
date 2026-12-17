@@ -28,6 +28,12 @@ jobs:
           cache-dependency-path: go.sum
       - name: Test
         run: go test -mod=readonly -count=1 -timeout=3m -v ./...
-      # MinGW handles the legacy COFF relocations in rsrc_windows.syso.
+      # The committed resource object is i386. Convert it only in the runner.
+      - name: Convert Windows resources to amd64
+        working-directory: pkg/deej/cmd
+        shell: bash
+        run: |
+          objcopy -I pe-i386 -O pe-x86-64 rsrc_windows.syso rsrc.amd64
+          mv rsrc.amd64 rsrc_windows.syso
       - name: Build Windows executable
-        run: go build -mod=readonly -ldflags=-linkmode=external -o deej.exe ./pkg/deej/cmd
+        run: go build -mod=readonly -o deej.exe ./pkg/deej/cmd
