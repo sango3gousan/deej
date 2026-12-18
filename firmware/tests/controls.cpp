@@ -1,10 +1,60 @@
-#include "../deej_ble/Controls.h"
+#include "../deej_ble/Publisher.h"
 #include <cassert>
 #include <fstream>
 
 using namespace deej;
 
+struct MockState {
+  bool enabled = false;
+  bool busy = false;
+  int notifications = 0;
+  uint8_t readable = 0;
+  uint8_t sent = 0;
+
+  int write(const uint8_t* data, int size) {
+    readable = data[0];
+    return size;
+  }
+  bool notifyEnabled() { return enabled; }
+  bool notify(const uint8_t* data, int size) {
+    assert(size == FrameSize);
+    if (busy) return false;
+    ++notifications;
+    sent = data[0];
+    return true;
+  }
+};
+
+static void testPublisher() {
+  Controls controls;
+  Publisher publisher;
+  MockState state;
+  Sample s = {{42, 0, 0, 0, 0}, 0};
+  controls.update(s, 0);
+  assert(publisher.publish(controls, state, false));
+  assert(state.readable == 42 && state.notifications == 0);
+  state.enabled = true;
+  assert(publisher.publish(controls, state, true));
+  assert(publisher.publish(controls, state, true));
+  assert(state.sent == 42 && state.notifications == 1);
+  state.busy = true;
+  for (int v = 50; v <= 60; v += 10) {
+    s.volume[0] = static_cast<uint16_t>(v);
+    assert(controls.update(s, v));
+    publisher.markChanged();
+    assert(!publisher.publish(controls, state, true));
+    assert(state.readable == v && state.sent == 42);
+  }
+  state.busy = false;
+  assert(publisher.publish(controls, state, true));
+  assert(state.sent == 60 && state.notifications == 2);
+  assert(publisher.publish(controls, state, false));
+  assert(publisher.publish(controls, state, true));
+  assert(state.notifications == 3);
+}
+
 int main() {
+  testPublisher();
   Controls c;
   Sample s = {{0, 256, 512, 768, 1023}, 5};
   uint8_t frame[FrameSize];

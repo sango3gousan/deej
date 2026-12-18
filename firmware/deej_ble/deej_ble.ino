@@ -1,6 +1,6 @@
 #include <bluefruit.h>
 #include <Adafruit_TinyUSB.h>
-#include "Controls.h"
+#include "Publisher.h"
 
 using namespace deej;
 
@@ -10,10 +10,7 @@ const uint8_t switches[Channels] = {D5, D6, D7, D8, D9};
 BLEService mixer(ServiceUUID);
 BLECharacteristic snapshot(StateUUID);
 Controls controls;
-uint8_t frame[FrameSize];
-bool dirty = true;
-bool pending = false;
-bool subscribed = false;
+Publisher publisher;
 
 static void sampleInputs() {
   Sample sample = {};
@@ -23,21 +20,7 @@ static void sampleInputs() {
     sample.volume[i] = (sum + 2) / 4;
     if (digitalRead(switches[i]) == LOW) sample.mute |= 1u << i;
   }
-  if (controls.update(sample, millis())) dirty = true;
-}
-
-static void publish() {
-  // Keep Read current even with no central or while notifications are blocked.
-  if (dirty) {
-    controls.encode(frame);
-    if (snapshot.write(frame, FrameSize) != FrameSize) return;
-    dirty = false;
-    pending = true;
-  }
-  const bool enabled = Bluefruit.connected() && snapshot.notifyEnabled();
-  if (enabled && !subscribed) pending = true;
-  subscribed = enabled;
-  if (enabled && pending && snapshot.notify(frame, FrameSize)) pending = false;
+  if (controls.update(sample, millis())) publisher.markChanged();
 }
 
 static void requireSuccess(bool ok) {
@@ -70,8 +53,7 @@ void setup() {
     sampleInputs();
     delay(10);
   }
-  publish();
-  requireSuccess(!dirty);
+  requireSuccess(publisher.publish(controls, snapshot, false));
   requireSuccess(Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE));
   requireSuccess(Bluefruit.Advertising.addService(mixer));
   requireSuccess(Bluefruit.ScanResponse.addName());
@@ -82,8 +64,8 @@ void setup() {
 void loop() {
   const uint32_t start = millis();
   sampleInputs();
-  publish();
-  const uint32_t period = (dirty || (subscribed && pending)) ? 10 : controls.interval(millis());
+  const bool ok = publisher.publish(controls, snapshot, Bluefruit.connected());
+  const uint32_t period = ok ? controls.interval(millis()) : 10;
   const uint32_t elapsed = millis() - start;
   delay(elapsed < period ? period - elapsed : 1);
 }
