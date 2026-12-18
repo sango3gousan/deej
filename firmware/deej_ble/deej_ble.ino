@@ -12,6 +12,10 @@ BLECharacteristic snapshot(StateUUID);
 Controls controls;
 Publisher publisher;
 
+static void onSubscription(uint16_t, BLECharacteristic*, uint16_t value) {
+  publisher.onCccdWrite(value);
+}
+
 static void sampleInputs() {
   Sample sample = {};
   for (int i = 0; i < Channels; ++i) {
@@ -46,6 +50,7 @@ void setup() {
   snapshot.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
   snapshot.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
   snapshot.setFixedLen(FrameSize);
+  snapshot.setCccdWriteCallback(onSubscription, false);
   requireSuccess(snapshot.begin() == ERROR_NONE);
 
   // Settle the initial switch positions before exposing the first Read.

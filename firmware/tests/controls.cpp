@@ -51,9 +51,58 @@ static void testPublisher() {
   assert(publisher.publish(controls, state, false));
   assert(publisher.publish(controls, state, true));
   assert(state.notifications == 3);
+
+  // Both CCCD writes occur between publish calls, so polling sees no edge.
+  publisher.onCccdWrite(0);
+  publisher.onCccdWrite(1);
+  assert(publisher.publish(controls, state, true));
+  assert(state.notifications == 4 && state.sent == 60);
+  assert(publisher.publish(controls, state, true));
+  assert(state.notifications == 4);
+
+  publisher.onCccdWrite(0);
+  state.enabled = false;
+  assert(publisher.publish(controls, state, true));
+  assert(state.notifications == 4);
+  publisher.onCccdWrite(1);
+  state.enabled = true;
+  state.busy = true;
+  assert(!publisher.publish(controls, state, true));
+  state.busy = false;
+  assert(publisher.publish(controls, state, true));
+  assert(state.notifications == 5);
+}
+
+static void testEndpoint(bool high) {
+  Controls controls;
+  Publisher publisher;
+  MockState state;
+  state.enabled = true;
+  Sample s = {};
+  uint8_t frame[FrameSize];
+  auto sample = [&](int distance, uint32_t now) {
+    s.volume[0] = static_cast<uint16_t>(high ? 1023 - distance : distance);
+    if (controls.update(s, now)) publisher.markChanged();
+    assert(publisher.publish(controls, state, true));
+    controls.encode(frame);
+    return frame[0] + 256 * frame[1];
+  };
+
+  assert(sample(3, 0) == (high ? 1020 : 3));
+  const int before = state.notifications;
+  for (int n = 0; n <= 100; ++n) {
+    assert(sample(2 + n % 2, 10 + n * 10) == (high ? 1023 : 0));
+  }
+  assert(state.notifications == before + 1);
+  assert(controls.interval(1010) == 200);
+  assert(sample(4, 1210) == (high ? 1023 : 0));
+  assert(sample(5, 1410) == (high ? 1018 : 5));
+  assert(controls.interval(1410) == 10);
 }
 
 int main() {
+  testEndpoint(false);
+  testEndpoint(true);
   testPublisher();
   Controls c;
   Sample s = {{0, 256, 512, 768, 1023}, 5};
@@ -78,8 +127,8 @@ int main() {
   assert(c.update(s, 1630));
   c.encode(frame);
   assert(frame[4] == 253 && frame[5] == 1);
-  s.volume[0] = 3;
-  s.volume[4] = 1020;
+  s.volume[0] = 5;
+  s.volume[4] = 1018;
   assert(c.update(s, 1640));
   s.volume[0] = 2;
   s.volume[4] = 1021;

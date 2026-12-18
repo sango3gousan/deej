@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include "Controls.h"
 
 namespace deej {
@@ -9,8 +10,14 @@ class Publisher {
   bool dirty = true;
   bool pending = false;
   bool subscribed = false;
+  std::atomic<bool> resync{false};
 
 public:
+  // The BLE event task must not touch the loop's frame or pending state.
+  void onCccdWrite(uint16_t value) {
+    if (value & 1u) resync.store(true);
+  }
+
   void markChanged() { dirty = true; }
 
   template<class Characteristic>
@@ -22,6 +29,8 @@ public:
       dirty = false;
       pending = true;
     }
+    // A disable/enable pair can occur entirely between two samples.
+    if (resync.exchange(false)) pending = true;
     const bool enabled = connected && snapshot.notifyEnabled();
     if (enabled && !subscribed) pending = true;
     subscribed = enabled;

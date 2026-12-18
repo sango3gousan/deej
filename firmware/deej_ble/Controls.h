@@ -38,8 +38,10 @@ public:
       }
 
       int v = sample.volume[i];
-      if (v <= 2) v = 0;
-      if (v >= 1021) v = 1023;
+      // Enter an endpoint within two counts, leave it five counts away.
+      // Ignore zero-initialized state when sampling for the first time.
+      if (v <= 2 || (initialized && state.volume[i] == 0 && v < 5)) v = 0;
+      if (v >= 1021 || (initialized && state.volume[i] == 1023 && v > 1018)) v = 1023;
       const int delta = v - state.volume[i];
       if (!initialized || delta >= 3 || delta <= -3) {
         state.volume[i] = static_cast<uint16_t>(v);
