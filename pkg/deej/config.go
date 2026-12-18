@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -13,10 +14,11 @@ import (
 	"github.com/omriharel/deej/pkg/deej/util"
 )
 
-// CanonicalConfig provides application-wide access to configuration fields,
-// as well as loading/file watching logic for deej's configuration file
-type CanonicalConfig struct {
+// activeSettings can be restored without copying locks or Viper's file watcher.
+// Each load constructs a new slider map, leaving the previous map untouched.
+type activeSettings struct {
 	SliderMapping *sliderMap
+	Input         string
 
 	ConnectionInfo struct {
 		COMPort  string
@@ -26,6 +28,18 @@ type CanonicalConfig struct {
 	InvertSliders bool
 
 	NoiseReductionLevel string
+}
+
+// CanonicalConfig provides application-wide access to configuration fields,
+// as well as loading/file watching logic for deej's configuration file
+type CanonicalConfig struct {
+	activeSettings
+
+	// Serialize config publication and session replacement with volume changes.
+	applyMu         sync.Mutex
+	generation      uint64
+	refreshSessions func() error
+	reloadInput     func() error
 
 	logger             *zap.SugaredLogger
 	notifier           Notifier
@@ -50,6 +64,7 @@ const (
 
 	configKeySliderMapping       = "slider_mapping"
 	configKeyInvertSliders       = "invert_sliders"
+	configKeyInput               = "input"
 	configKeyCOMPort             = "com_port"
 	configKeyBaudRate            = "baud_rate"
 	configKeyNoiseReductionLevel = "noise_reduction"
@@ -87,6 +102,7 @@ func NewConfig(logger *zap.SugaredLogger, notifier Notifier) (*CanonicalConfig, 
 
 	userConfig.SetDefault(configKeySliderMapping, map[string][]string{})
 	userConfig.SetDefault(configKeyInvertSliders, false)
+	userConfig.SetDefault(configKeyInput, inputSerial)
 	userConfig.SetDefault(configKeyCOMPort, defaultCOMPort)
 	userConfig.SetDefault(configKeyBaudRate, defaultBaudRate)
 
@@ -139,6 +155,7 @@ func (cc *CanonicalConfig) Load() error {
 	// canonize the configuration with viper's helpers
 	if err := cc.populateFromVipers(); err != nil {
 		cc.logger.Warnw("Failed to populate config fields", "error", err)
+		cc.notifier.Notify("Invalid configuration!", err.Error())
 		return fmt.Errorf("populate config fields: %w", err)
 	}
 
@@ -189,13 +206,11 @@ func (cc *CanonicalConfig) WatchConfigFileChanges() {
 				// wait a bit to let the editor actually flush the new file contents to disk
 				<-time.After(delayBetweenEventAndReload)
 
-				if err := cc.Load(); err != nil {
-					cc.logger.Warnw("Failed to reload config file", "error", err)
+				if err := cc.reload(); err != nil {
+					cc.logger.Warnw("Failed to reload configuration", "error", err)
 				} else {
 					cc.logger.Info("Reloaded config successfully")
 					cc.notifier.Notify("Configuration reloaded!", "Your changes have been applied.")
-
-					cc.onConfigReloaded()
 				}
 
 				// don't forget to update the time
@@ -217,6 +232,15 @@ func (cc *CanonicalConfig) StopWatchingConfigFile() {
 
 func (cc *CanonicalConfig) populateFromVipers() error {
 
+	mode := strings.ToLower(strings.TrimSpace(cc.userConfig.GetString(configKeyInput)))
+	if mode != inputSerial && mode != inputBLE {
+		return fmt.Errorf("unknown input %q (expected serial or ble)", mode)
+	}
+	if cc.Input != "" && mode != cc.Input {
+		return fmt.Errorf("changing input from %s to %s requires a restart", cc.Input, mode)
+	}
+	cc.Input = mode
+
 	// merge the slider mappings from the user and internal configs
 	cc.SliderMapping = sliderMapFromConfigs(
 		cc.userConfig.GetStringMapStringSlice(configKeySliderMapping),
@@ -224,16 +248,21 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 	)
 
 	// get the rest of the config fields - viper saves us a lot of effort here
-	cc.ConnectionInfo.COMPort = cc.userConfig.GetString(configKeyCOMPort)
+	if mode == inputSerial {
+		cc.ConnectionInfo.COMPort = cc.userConfig.GetString(configKeyCOMPort)
 
-	cc.ConnectionInfo.BaudRate = cc.userConfig.GetInt(configKeyBaudRate)
-	if cc.ConnectionInfo.BaudRate <= 0 {
-		cc.logger.Warnw("Invalid baud rate specified, using default value",
-			"key", configKeyBaudRate,
-			"invalidValue", cc.ConnectionInfo.BaudRate,
-			"defaultValue", defaultBaudRate)
+		cc.ConnectionInfo.BaudRate = cc.userConfig.GetInt(configKeyBaudRate)
+		if cc.ConnectionInfo.BaudRate <= 0 {
+			cc.logger.Warnw("Invalid baud rate specified, using default value",
+				"key", configKeyBaudRate,
+				"invalidValue", cc.ConnectionInfo.BaudRate,
+				"defaultValue", defaultBaudRate)
 
-		cc.ConnectionInfo.BaudRate = defaultBaudRate
+			cc.ConnectionInfo.BaudRate = defaultBaudRate
+		}
+	} else {
+		cc.ConnectionInfo.COMPort = ""
+		cc.ConnectionInfo.BaudRate = 0
 	}
 
 	cc.InvertSliders = cc.userConfig.GetBool(configKeyInvertSliders)
@@ -244,10 +273,50 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 	return nil
 }
 
-func (cc *CanonicalConfig) onConfigReloaded() {
+func (cc *CanonicalConfig) reload() error {
+	return cc.applyReload(cc.Load)
+}
+
+// Keep the previous settings and session handles together if discovery fails.
+func (cc *CanonicalConfig) applyReload(load func() error) error {
+	cc.applyMu.Lock()
+	defer cc.applyMu.Unlock()
+
+	previous, generation := cc.activeSettings, cc.generation
+	if err := load(); err != nil {
+		cc.activeSettings = previous
+		return err
+	}
+	if err := cc.onConfigReloaded(); err != nil {
+		// The generation advances only once session discovery has committed.
+		if cc.generation == generation {
+			cc.activeSettings = previous
+		}
+		if cc.notifier != nil {
+			cc.notifier.Notify("Configuration reload failed", err.Error())
+		}
+		return err
+	}
+	return nil
+}
+
+func (cc *CanonicalConfig) onConfigReloaded() error {
+	if cc.refreshSessions != nil {
+		if err := cc.refreshSessions(); err != nil {
+			return fmt.Errorf("refresh audio sessions: %w", err)
+		}
+	}
+	cc.generation++
+	if cc.reloadInput != nil {
+		if err := cc.reloadInput(); err != nil {
+			return fmt.Errorf("reload input: %w", err)
+		}
+	}
+
 	cc.logger.Debug("Notifying consumers about configuration reload")
 
 	for _, consumer := range cc.reloadConsumers {
 		consumer <- true
 	}
+	return nil
 }

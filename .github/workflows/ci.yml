@@ -1,0 +1,46 @@
+name: Windows CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+      - name: Test
+        run: go test -mod=readonly -count=1 -timeout=3m -v ./...
+      # The committed resource object is i386. Convert it only in the runner.
+      - name: Convert Windows resources to amd64
+        working-directory: pkg/deej/cmd
+        shell: bash
+        run: |
+          windres -F pe-i386 -J coff -O res -i rsrc_windows.syso -o deej.res
+          windres -F pe-x86-64 -J res -O coff -i deej.res -o rsrc_windows.syso
+      - name: Build Windows executable
+        run: go build -mod=readonly -o deej.exe ./pkg/deej/cmd
+      - name: Upload Windows test executable
+        uses: actions/upload-artifact@v6
+        with:
+          name: deej-windows-amd64
+          path: deej.exe
+          if-no-files-found: error
+          retention-days: 14
