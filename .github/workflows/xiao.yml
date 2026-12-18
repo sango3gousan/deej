@@ -1,0 +1,33 @@
+name: XIAO BLE
+on:
+  push:
+    paths: ['firmware/**', 'testdata/ble-v1.hex', '.github/workflows/xiao.yml']
+  pull_request:
+    paths: ['firmware/**', 'testdata/ble-v1.hex', '.github/workflows/xiao.yml']
+permissions:
+  contents: read
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test controls and BLE v1 frame
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/tests/controls.cpp -o /tmp/controls
+          /tmp/controls
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Compile for Seeed XIAO nRF52840
+        env:
+          INDEX: https://files.seeedstudio.com/arduino/package_seeeduino_boards_index.json
+        run: |
+          arduino-cli core update-index --additional-urls "$INDEX"
+          arduino-cli core install Seeeduino:nrf52@1.1.13 --additional-urls "$INDEX"
+          arduino-cli compile --fqbn Seeeduino:nrf52:xiaonRF52840 --output-dir build firmware/deej_ble
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deej-xiao-nrf52840
+          path: |
+            build/*.uf2
+            build/*.hex
+            build/*.zip
+          if-no-files-found: error
