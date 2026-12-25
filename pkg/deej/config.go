@@ -3,6 +3,7 @@ package deej
 import (
 	"fmt"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 type activeSettings struct {
 	SliderMapping *sliderMap
 	Input         string
+	BLEAddress    string
 
 	ConnectionInfo struct {
 		COMPort  string
@@ -238,6 +240,13 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 	}
 	if cc.Input != "" && mode != cc.Input {
 		return fmt.Errorf("changing input from %s to %s requires a restart", cc.Input, mode)
+	}
+	if mode == inputBLE {
+		address := strings.TrimSpace(cc.userConfig.GetString("ble_address"))
+		if !regexp.MustCompile("^[0-9a-fA-F]{12}$").MatchString(address) {
+			return fmt.Errorf("BLE requires ble_address (12 hex digits from deej-ble.exe --list)")
+		}
+		cc.BLEAddress = address
 	}
 	cc.Input = mode
 

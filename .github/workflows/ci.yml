@@ -26,6 +26,9 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: go.sum
+      - name: Build and test WinRT receiver
+        shell: cmd
+        run: ble\build.bat test
       - name: Test
         run: go test -mod=readonly -count=1 -timeout=3m -v ./...
       # The committed resource object is i386. Convert it only in the runner.
@@ -41,6 +44,8 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: deej-windows-amd64
-          path: deej.exe
+          path: |
+            deej.exe
+            deej-ble.exe
           if-no-files-found: error
           retention-days: 14

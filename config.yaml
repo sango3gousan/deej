@@ -19,7 +19,8 @@ slider_mapping:
 invert_sliders: false
 
 # Optional input source (default: serial). Restart to change source.
-# BLE is reserved for Windows support in issue #4 and currently reports an error.
+# Windows BLE: set input to ble and copy your address from deej-ble.exe --list.
+# ble_address: "ABCDEF012345"
 # input: serial
 
 # settings for connecting to the arduino board

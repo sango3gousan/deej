@@ -48,12 +48,16 @@ func TestInputSelection(t *testing.T) {
 		}
 	}
 
-	ble := inputFixture(t, "input: ble\n")
+	ble := inputFixture(t, "input: ble\nble_address: ABCDEF012345\n")
 	if ble.config.ConnectionInfo.COMPort != "" || ble.config.ConnectionInfo.BaudRate != 0 {
 		t.Fatal("BLE inherited serial defaults")
 	}
-	if src, err := newInput(ble); err == nil || src != nil || !strings.Contains(err.Error(), "BLE") {
-		t.Fatalf("expected explicit BLE error without serial fallback, got %T, %v", src, err)
+	ble.config.userConfig.Set("ble_address", "1234")
+	if ble.config.populateFromVipers() == nil {
+		t.Fatal("accepted invalid BLE address")
+	}
+	if ble.config.BLEAddress != "ABCDEF012345" {
+		t.Fatal("lost BLE address")
 	}
 }
 
