@@ -14,6 +14,7 @@
 #include <io.h>
 #include <memory>
 #include <thread>
+#include <map>
 
 using namespace winrt;
 using namespace Windows::Devices::Bluetooth;
@@ -108,24 +109,76 @@ int main(int argc, char** argv) try {
     }
 
     // Observe the advertisement first so Windows can resolve unpaired devices.
-    auto found = std::make_shared<std::atomic<int>>(-1);
+    struct Scan {
+        std::mutex lock;
+        std::map<uint64_t, BluetoothAddressType> matches;
+        unsigned packets = 0;
+        std::atomic<int> error{-1};
+    };
+    auto scan = std::make_shared<Scan>();
     BluetoothLEAdvertisementWatcher watcher;
-    watcher.AdvertisementFilter().Advertisement().ServiceUuids().Append(serviceId);
+    // The XIAO puts its name in the scan response. Windows may deliver
+    // that separately from the packet containing the service UUID.
+    watcher.ScanningMode(BluetoothLEScanningMode::Active);
+    auto stopped = watcher.Stopped(auto_revoke, [scan](auto const&, auto const& args) {
+        scan->error = static_cast<int>(args.Error());
+    });
     auto token = watcher.Received(auto_revoke, [=](auto const&, auto const& args) {
         auto address = args.BluetoothAddress();
-        if (list) printf("%012llX\n", static_cast<unsigned long long>(address));
-        else if (address == target) *found = static_cast<int>(args.BluetoothAddressType());
+        std::lock_guard guard(scan->lock);
+        ++scan->packets;
+        if (!list && address != target) return;
+        auto ad = args.Advertisement();
+        uint32_t index = 0;
+        // Only a discovery hint. receive() requires both exact GATT UUIDs.
+        if (ad.ServiceUuids().IndexOf(serviceId, index) || ad.LocalName() == L"deej Wireless")
+            scan->matches[address] = args.BluetoothAddressType();
     });
+    if (list) fprintf(stderr, "Scanning for deej Wireless (10 seconds)...\n");
     watcher.Start();
-    for (int i = 0; i < 100 && !stopping && *found < 0; ++i)
+    for (int i = 0; i < 100 && !stopping && scan->error < 0; ++i) {
         std::this_thread::sleep_for(100ms);
+        std::lock_guard guard(scan->lock);
+        if (!list && !scan->matches.empty()) break;
+    }
+    bool aborted = watcher.Status() == BluetoothLEAdvertisementWatcherStatus::Aborted;
     watcher.Stop();
     token.revoke();
-    if (list || stopping) return 0;
-    if (*found < 0) throw std::runtime_error("No matching advertisement in 10 seconds");
+    stopped.revoke();
+    if (stopping) return 0;
+    if (aborted || scan->error > 0) {
+        const char* reason = "Check Bluetooth and adapter";
+        const int code = scan->error.load();
+        switch (static_cast<BluetoothError>(code)) {
+        case BluetoothError::DisabledByUser: reason = "Bluetooth disabled by user"; break;
+        case BluetoothError::RadioNotAvailable: reason = "Bluetooth radio unavailable"; break;
+        case BluetoothError::DisabledByPolicy: reason = "Bluetooth disabled by policy"; break;
+        case BluetoothError::ConsentRequired: reason = "Bluetooth permission required"; break;
+        default: break;
+        }
+        fprintf(stderr, "Windows BLE scan aborted (BluetoothError %d): %s.\n", code, reason);
+        return 1;
+    }
+    BluetoothAddressType type;
+    {
+        std::lock_guard guard(scan->lock);
+        if (!scan->packets)
+            throw std::runtime_error("No BLE packets received. Check PC Bluetooth, adapter and antenna.");
+        if (scan->matches.empty()) {
+            fprintf(stderr, "Received %u BLE packets but no matching deej. Disconnect other clients and check XIAO power.\n",
+                    scan->packets);
+            return 1;
+        }
+        if (list) {
+            for (auto const& entry : scan->matches)
+                printf("%012llX\n", static_cast<unsigned long long>(entry.first));
+            return 0;
+        }
+        type = scan->matches.at(target);
+    }
 
     auto device = BluetoothLEDevice::FromBluetoothAddressAsync(
-        target, static_cast<BluetoothAddressType>(found->load())).get();
+        target, type).get();
     if (!device) throw std::runtime_error("Cannot open BLE device");
     receive(device);
     device.Close();
