@@ -1,9 +1,6 @@
 package deej
 
-import (
-	"fmt"
-	"runtime"
-)
+import "fmt"
 
 const (
 	inputSerial = "serial"
@@ -30,10 +27,7 @@ func newInput(d *Deej) (sliderInput, error) {
 	case inputSerial:
 		return NewSerialIO(d, d.logger)
 	case inputBLE:
-		if runtime.GOOS != "windows" {
-			return nil, fmt.Errorf("BLE input requires Windows")
-		}
-		return nil, fmt.Errorf("BLE input is not implemented yet (issue #4)")
+		return newBLEInput(d)
 	default:
 		return nil, fmt.Errorf("unknown input %q", d.config.Input)
 	}
