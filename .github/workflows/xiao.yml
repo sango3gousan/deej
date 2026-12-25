@@ -19,6 +19,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+      - run: python firmware/tests/test_measure.py
       - run: python -m pip install adafruit-nrfutil==0.5.3.post16
       - name: Compile for Seeed XIAO nRF52840
         env:
