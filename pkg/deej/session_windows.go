@@ -17,6 +17,7 @@ var errRefreshSessions = errors.New("Trigger session refresh")
 type wcaSession struct {
 	baseSession
 
+	instanceID  string
 	pid         uint32
 	processName string
 
@@ -28,6 +29,7 @@ type wcaSession struct {
 
 type masterSession struct {
 	baseSession
+	deviceID string
 
 	volume *wca.IAudioEndpointVolume
 

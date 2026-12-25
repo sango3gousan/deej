@@ -237,6 +237,12 @@ func (sf *wcaSessionFinder) getMasterSession(mmDevice *wca.IMMDevice, key string
 		return nil, fmt.Errorf("create master session: %w", err)
 	}
 
+	id, err := audioID(unsafe.Pointer(mmDevice), mmDevice.VTable().GetId)
+	if err != nil {
+		sf.logger.Warnw("Cannot identify endpoint for mute control", "error", err)
+	} else {
+		master.deviceID = "device:" + id
+	}
 	return master, nil
 }
 
@@ -249,6 +255,8 @@ func (sf *wcaSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
 		sf.logger.Warnw("Failed to enumerate active audio endpoints", "error", err)
 		return fmt.Errorf("enumerate active audio endpoints: %w", err)
 	}
+
+	defer deviceCollection.Release()
 
 	// check how many devices there are
 	var deviceCount uint32

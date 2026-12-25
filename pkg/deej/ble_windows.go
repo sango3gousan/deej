@@ -111,6 +111,7 @@ func (b *bleInput) Reload() error {
 func (b *bleInput) run(ctx context.Context, address string, generation uint64, invert bool) {
 	defer close(b.done)
 	for ctx.Err() == nil {
+		link, disconnect := context.WithCancel(ctx)
 		var last bleSnapshot
 		seen := false
 		// connect delivers frames synchronously and joins the helper before returning.
@@ -123,24 +124,29 @@ func (b *bleInput) run(ctx context.Context, address string, generation uint64, i
 				b.logger.Infow("BLE synchronized", "address", address)
 			}
 			b.logger.Debugw("BLE snapshot", "volume", s.volume, "mute", s.mute, "battery", s.battery)
+			frame := &wirelessFrame{link: link, mute: s.mute, switches: last.mute ^ s.mute, sync: !seen}
 			for i, raw := range s.volume {
-				if seen && last.volume[i] == raw {
-					continue
+				if !seen || last.volume[i] != raw {
+					frame.moved |= 1 << i
 				}
 				if invert {
 					raw = 1023 - raw
 				}
-				event := SliderMoveEvent{SliderID: i, PercentValue: float32(raw) / 1023, Generation: generation}
-				for _, ch := range b.consumers {
-					select {
-					case ch <- event:
-					case <-ctx.Done():
-						return
-					}
-				}
+				frame.volume[i] = float32(raw) / 1023
 			}
 			last, seen = s, true
+			if frame.moved == 0 && frame.switches == 0 {
+				return // battery only
+			}
+			for _, ch := range b.consumers {
+				select {
+				case ch <- SliderMoveEvent{Frame: frame, Generation: generation}:
+				case <-ctx.Done():
+					return
+				}
+			}
 		})
+		disconnect()
 		if ctx.Err() != nil {
 			return
 		}
