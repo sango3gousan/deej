@@ -23,6 +23,7 @@ type sessionMap struct {
 
 	lastSessionRefresh time.Time
 	unmappedSessions   []Session
+	wireless           wirelessState
 }
 
 const (
@@ -88,6 +89,8 @@ func (m *sessionMap) initialize() error {
 }
 
 func (m *sessionMap) release() error {
+	m.deej.config.applyMu.Lock()
+	defer m.deej.config.applyMu.Unlock()
 	if err := m.sessionFinder.Release(); err != nil {
 		m.logger.Warnw("Failed to release session finder during session map release", "error", err)
 		return fmt.Errorf("release session finder during release: %w", err)
@@ -126,10 +129,22 @@ func (m *sessionMap) setupOnSliderMove() {
 	sliderEventsChannel := m.deej.input.SubscribeToSliderMoveEvents()
 
 	go func() {
+		var pending SliderMoveEvent
+		var tick <-chan time.Time
+		if m.deej.config.Input == inputBLE {
+			ticker := time.NewTicker(minTimeBetweenSessionRefreshes)
+			defer ticker.Stop()
+			tick = ticker.C
+		}
 		for {
 			select {
 			case event := <-sliderEventsChannel:
 				m.handleSliderMoveEvent(event)
+				pending = event
+			case <-tick:
+				if pending.Frame != nil && pending.Frame.mute != 0 {
+					m.pollMuted(pending)
+				}
 			}
 		}
 	}()
@@ -202,6 +217,11 @@ func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
 
 	// The event may have been waiting on applyMu during a mapping change.
 	if event.Generation != m.deej.config.generation {
+		return
+	}
+
+	if event.Frame != nil {
+		m.applyWireless(event.Frame, false)
 		return
 	}
 

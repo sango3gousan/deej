@@ -58,6 +58,8 @@ func TestBLEReconnect(t *testing.T) {
 		if attempt == 1 {
 			send(data)
 			send(data[:11])
+			data[11] = 50
+			send(data)
 			data[10] = 0
 			send(data)
 			data[0] = 1
@@ -70,28 +72,34 @@ func TestBLEReconnect(t *testing.T) {
 	ch := b.SubscribeToSliderMoveEvents()
 	b.Start()
 	defer b.Stop()
-	check := func(id int, value float32, gen uint64) {
+	check := func(moved, mute, switches byte, first float32, gen uint64) *wirelessFrame {
 		t.Helper()
 		select {
 		case e := <-ch:
-			if e.SliderID != id || e.PercentValue != value || e.Generation != gen {
-				t.Fatalf("unexpected event %+v", e)
+			f := e.Frame
+			if f == nil || f.moved != moved || f.mute != mute || f.switches != switches ||
+				f.volume[0] != first || e.Generation != gen {
+				t.Fatalf("unexpected frame %+v", f)
 			}
+			return f
 		case <-time.After(time.Second):
-			t.Fatal("missing event", id)
+			t.Fatal("missing frame")
+			return nil
 		}
 	}
-	for i, v := range []float32{0, 256, 512, 768, 1023} {
-		check(i, v/1023, 0)
+	initial := check(31, 5, 5, 0, 0)
+	if !initial.sync || initial.volume != [5]float32{0, 256.0 / 1023, 512.0 / 1023, 768.0 / 1023, 1} {
+		t.Fatal(initial)
 	}
-	check(0, 1.0/1023, 0)
-	for i, v := range []float32{1, 256, 512, 768, 1023} {
-		check(i, v/1023, 0)
+	check(0, 0, 5, 0, 0)
+	check(1, 0, 0, 1.0/1023, 0)
+	if !check(31, 0, 0, 1.0/1023, 0).sync || initial.link.Err() == nil {
+		t.Fatal("expected a fresh link")
 	}
 	d.config.generation++
 	d.config.InvertSliders = true
 	b.Reload()
-	check(0, 1022.0/1023, 1)
+	check(31, 0, 0, 1022.0/1023, 1)
 	// Cancellation must also unblock a pending send to a busy session map.
 	b.Stop()
 	b.Stop()

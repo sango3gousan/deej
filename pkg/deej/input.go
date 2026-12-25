@@ -20,6 +20,7 @@ type SliderMoveEvent struct {
 	SliderID     int
 	PercentValue float32
 	Generation   uint64
+	Frame        *wirelessFrame // BLE delivers all channels atomically
 }
 
 func newInput(d *Deej) (sliderInput, error) {
