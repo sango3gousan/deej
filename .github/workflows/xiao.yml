@@ -35,3 +35,18 @@ jobs:
             build/*.hex
             build/*.zip
           if-no-files-found: error
+      - name: Test four-channel controls and BLE frame
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/tests/live4.cpp -o /tmp/live4
+          /tmp/live4
+      - name: Compile four-channel firmware for XIAO nRF52840 Sense
+        run: arduino-cli compile --fqbn Seeeduino:nrf52:xiaonRF52840Sense --output-dir live4 firmware/deej_live4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deej-live4-sense
+          path: |
+            live4/*.uf2
+            live4/*.hex
+            live4/*.zip
+            firmware/deej_live4/
+          if-no-files-found: error
