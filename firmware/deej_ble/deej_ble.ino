@@ -1,6 +1,7 @@
 #include <bluefruit.h>
 #include <Adafruit_TinyUSB.h>
 #include "Publisher.h"
+#include "PotPower.h"
 
 using namespace deej;
 
@@ -18,10 +19,11 @@ static void onSubscription(uint16_t, BLECharacteristic*, uint16_t value) {
 
 static void sampleInputs() {
   Sample sample = {};
+  readPots(sample,
+           [](bool on) { digitalWrite(D10, on ? LOW : HIGH); },
+           [](unsigned us) { delayMicroseconds(us); },
+           [](int i) { return analogRead(pots[i]); });
   for (int i = 0; i < Channels; ++i) {
-    uint32_t sum = 0;
-    for (int j = 0; j < 4; ++j) sum += analogRead(pots[i]);
-    sample.volume[i] = (sum + 2) / 4;
     if (digitalRead(switches[i]) == LOW) sample.mute |= 1u << i;
   }
   if (controls.update(sample, millis())) publisher.markChanged();
@@ -37,6 +39,9 @@ static void requireSuccess(bool ok) {
 }
 
 void setup() {
+  // Preload OFF before enabling the output. External pull-up holds OFF at reset.
+  digitalWrite(D10, HIGH);
+  pinMode(D10, OUTPUT_H0S1);
   pinMode(LED_BUILTIN, OUTPUT);
   digitalWrite(LED_BUILTIN, HIGH);
   analogReference(AR_VDD4); // full scale tracks the supply to the pots

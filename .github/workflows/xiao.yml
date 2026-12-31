@@ -28,6 +28,16 @@ jobs:
           arduino-cli core update-index --additional-urls "$INDEX"
           arduino-cli core install Seeeduino:nrf52@1.1.13 --additional-urls "$INDEX"
           arduino-cli compile --fqbn Seeeduino:nrf52:xiaonRF52840 --output-dir build firmware/deej_ble
+          arduino-cli compile --fqbn Seeeduino:nrf52:xiaonRF52840Sense --output-dir sense firmware/deej_ble
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deej-xiao-nrf52840-sense
+          path: |
+            sense/*.uf2
+            sense/*.hex
+            sense/*.zip
+            firmware/deej_ble/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: deej-xiao-nrf52840
