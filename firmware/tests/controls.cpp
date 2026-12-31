@@ -1,3 +1,4 @@
+#include "../deej_ble/PotPower.h"
 #include "../deej_ble/Publisher.h"
 #include <cassert>
 #include <fstream>
@@ -100,7 +101,34 @@ static void testEndpoint(bool high) {
   assert(controls.interval(1410) == 10);
 }
 
+static void testPotPower() {
+  Sample sample = {};
+  int phase = 0;
+  int reads = 0;
+  readPots(sample, [&](bool on) {
+    if (on) {
+      assert(phase == 0);
+      phase = 1;
+    } else {
+      assert(phase == 2 && reads == 4 * Channels);
+      phase = 3;
+    }
+  }, [&](unsigned us) {
+    assert(phase == 1 && us == 1000);
+    phase = 2;
+  }, [&](int channel) {
+    assert(phase == 2 && channel == reads / 4);
+    const int values[] = {0, 500, 1000, 1023, 250};
+    ++reads;
+    return values[channel] + (channel == 1 ? (reads % 2 ? -10 : 10) : 0);
+  });
+  assert(phase == 3);
+  const int expected[] = {0, 512, 1023, 1023, 256};
+  for (int i = 0; i < Channels; ++i) assert(sample.volume[i] == expected[i]);
+}
+
 int main() {
+  testPotPower();
   testEndpoint(false);
   testEndpoint(true);
   testPublisher();
