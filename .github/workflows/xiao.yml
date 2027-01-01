@@ -50,11 +50,13 @@ jobs:
         run: |
           g++ -std=c++11 -Wall -Wextra -Werror firmware/tests/live4.cpp -o /tmp/live4
           /tmp/live4
-      - name: Compile four-channel firmware for XIAO nRF52840 Sense
-        run: arduino-cli compile --fqbn Seeeduino:nrf52:xiaonRF52840Sense --output-dir live4 firmware/deej_live4
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/tests/battery.cpp -o /tmp/battery
+          /tmp/battery
+      - name: Compile four-channel firmware for standard XIAO nRF52840
+        run: python firmware/build_live4.py --output live4
       - uses: actions/upload-artifact@v4
         with:
-          name: deej-live4-sense
+          name: deej-live4-standard-usb-test
           path: |
             live4/*.uf2
             live4/*.hex

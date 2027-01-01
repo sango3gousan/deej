@@ -4,6 +4,8 @@
 #include "PotPower.h"
 #include "MixerBLE.h"
 #include "SwitchScan.h"
+#include "Battery.h"
+#include <nrf_soc.h>
 
 using namespace deej;
 
@@ -17,19 +19,58 @@ Controls controls;
 Publisher publisher;
 MixerBLE transport(snapshot);
 
-#if !defined(PIN_LSM6DS3TR_C_POWER) || !defined(PIN_PDM_PWR) || !defined(PIN_WIRE1_SDA)
-#error Select Seeed XIAO nRF52840 Sense (non-mbed) with Seeeduino nRF52 1.1.13
+#if !defined(ARDUINO_Seeed_XIAO_nRF52840) || defined(TARGET_SEEED_XIAO_NRF52840_SENSE)
+#error Select Seeed XIAO nRF52840 (standard, non-mbed), Seeeduino nRF52 1.1.13
 #endif
 
-static void disableUnusedSensors() {
-  // Dedicated internal sensor lines only. D5 is a mute switch, not Wire1.
-  const uint8_t signalPins[] = {PIN_WIRE1_SDA, PIN_WIRE1_SCL,
-    PIN_LSM6DS3TR_C_INT1, PIN_PDM_CLK, PIN_PDM_DIN};
-  for (uint8_t pin : signalPins) nrf_gpio_cfg_default(g_ADigitalPinMap[pin]);
-  const uint8_t powerPins[] = {PIN_LSM6DS3TR_C_POWER, PIN_PDM_PWR};
-  for (uint8_t pin : powerPins) {
-    digitalWrite(pin, LOW);
-    pinMode(pin, OUTPUT);
+// USB-only test: set to 1 to demonstrate two warning flashes using fake mV.
+#define DEEJ_LED_TEST 0
+#ifdef DEEJ_LOCAL_VARIANT
+extern "C" void deejVerifyVariant();
+#endif
+static BatteryWarning warning;
+static uint32_t lastCheck, lastFlash;
+static bool ledOnNow;
+
+static uint16_t readBatteryMv() {
+  analogReference(AR_INTERNAL_1_8);
+  analogReadResolution(12);
+  analogSampleTime(40);
+  (void)analogRead(PIN_VBAT);
+  uint32_t total = 0;
+  for (int i = 0; i < 8; ++i) total += analogRead(PIN_VBAT);
+  analogReference(AR_VDD4);
+  analogReadResolution(10);
+  analogSampleTime(3);
+  return packMv((total + 4) / 8);
+}
+
+static void updateWarning(uint32_t now) {
+  if (now - lastCheck >= 2000) {
+    lastCheck = now;
+    uint32_t status = 0;
+    const bool usb = sd_power_usbregstatus_get(&status) != NRF_SUCCESS ||
+                     (status & POWER_USBREGSTATUS_VBUSDETECT_Msk);
+    const uint16_t mv = readBatteryMv();
+    const bool wasLow = warning.low;
+#if DEEJ_LED_TEST
+    static uint8_t steps = 0;
+    if (usb && steps < 6) {
+      warning.update(steps < 3 ? 3400 : 3750, false);
+      ++steps;
+    } else
+#endif
+    warning.update(mv, usb);
+    if (!wasLow && warning.low) lastFlash = now - 4000;
+  }
+  if (ledOnNow && (!warning.low || now - lastFlash >= 200)) {
+    digitalWrite(D9, LOW);
+    ledOnNow = false;
+  }
+  if (warning.low && now - lastFlash >= 4000) {
+    lastFlash = now;
+    digitalWrite(D9, HIGH);
+    ledOnNow = true;
   }
 }
 
@@ -63,17 +104,25 @@ static void requireSuccess(bool ok) {
 }
 
 void setup() {
+#ifdef DEEJ_LOCAL_VARIANT
+  deejVerifyVariant(); // Link failure if the builder used the stock variant.
+#endif
+  // Also set LOW in the project-specific initVariant build. Neither
+  // application code nor initVariant controls reset or the bootloader.
+  digitalWrite(VBAT_ENABLE, LOW);
+  pinMode(VBAT_ENABLE, OUTPUT);
+  nrf_gpio_cfg_default(g_ADigitalPinMap[PIN_VBAT]);
+  digitalWrite(D9, LOW);
+  pinMode(D9, OUTPUT);
   // Preload OFF before enabling the output. External pull-up holds OFF at reset.
   digitalWrite(D10, HIGH);
   pinMode(D10, OUTPUT_H0S1);
-  disableUnusedSensors();
   pinMode(LED_BUILTIN, OUTPUT);
   digitalWrite(LED_BUILTIN, HIGH);
   analogReference(AR_VDD4); // full scale tracks the supply to the pots
   analogReadResolution(10);
   SwitchScan::release(switches);
   nrf_gpio_cfg_default(g_ADigitalPinMap[A4]);
-  nrf_gpio_cfg_default(g_ADigitalPinMap[D9]);
 
   Bluefruit.autoConnLed(false);
   requireSuccess(Bluefruit.begin());
@@ -97,12 +146,14 @@ void setup() {
   requireSuccess(Bluefruit.ScanResponse.addName());
   Bluefruit.Advertising.restartOnDisconnect(true);
   requireSuccess(Bluefruit.Advertising.start(0));
+  lastCheck = millis();
 }
 
 void loop() {
   const uint32_t start = millis();
   sampleInputs();
   publisher.publish(controls, transport, Bluefruit.connected());
+  updateWarning(millis());
   const uint32_t now = millis();
   const uint32_t period = controls.interval(now);
   const uint32_t elapsed = now - start;
