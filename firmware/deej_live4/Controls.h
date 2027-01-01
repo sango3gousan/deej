@@ -82,7 +82,7 @@ public:
     // Preserve the five-slot Windows BLE protocol. Leave index 4 unmapped.
     frame[8] = frame[9] = 0;
     frame[10] = state.mute & 0x0f;
-    frame[11] = 0xff; // battery not measured
+    frame[11] = 0xff; // voltage is local only; state of charge unknown
   }
 };
 } // namespace deej
